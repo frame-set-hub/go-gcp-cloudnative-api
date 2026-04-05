@@ -1,0 +1,10 @@
+project_id  = "your-gcp-project"
+region      = "asia-southeast1"
+environment = "dev"
+db_password = "change-me-strong-password"
+jwt_secret  = "change-me-long-random-secret"
+
+# After first image push to Artifact Registry:
+# api_image = "asia-southeast1-docker.pkg.dev/your-gcp-project/task-api/task-api:latest"
+
+api_image = ""
