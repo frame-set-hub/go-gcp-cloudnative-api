@@ -11,7 +11,7 @@
     <img src="https://img.shields.io/badge/GCP-Pub/Sub-4285F4?style=for-the-badge&logo=googlecloud&logoColor=white" alt="GCP Pub/Sub" />
     <img src="https://img.shields.io/badge/GCP-Cloud_SQL-4285F4?style=for-the-badge&logo=googlecloud&logoColor=white" alt="GCP Cloud SQL" />
     <img src="https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black" alt="React" />
-    <img src="https://img.shields.io/badge/Vite-6-646CFF?style=for-the-badge&logo=vite&logoColor=white" alt="Vite" />
+    <img src="https://img.shields.io/badge/Vite-8-646CFF?style=for-the-badge&logo=vite&logoColor=white" alt="Vite" />
     <img src="https://img.shields.io/badge/Terraform-1.9-844FBA?style=for-the-badge&logo=terraform&logoColor=white" alt="Terraform" />
   </p>
 </p>
@@ -35,6 +35,8 @@
   - [Diagram — Backend request sequence (CRUD)](#diagram--backend-request-sequence-crud)
   - [Diagram — Pub/Sub event flow](#diagram--pubsub-event-flow)
   - [Diagram — GCP deployment topology](#diagram--gcp-deployment-topology)
+  - [Diagram — Frontend auth \& routing](#diagram--frontend-auth--routing)
+  - [Diagram — Local dev vs GCP Pub/Sub](#diagram--local-dev-vs-gcp-pubsub)
   - [Backend tech stack](#backend-tech-stack)
   - [Frontend tech stack](#frontend-tech-stack)
   - [Infrastructure / DevOps tech stack](#infrastructure--devops-tech-stack)
@@ -71,20 +73,24 @@ A focused domain that demonstrates all required integrations naturally:
 |--------|---------|
 | **User** | Registration, login, JWT token issuance |
 | **Task** | CRUD operations — title, description, status, priority, assignee |
-| **TaskEvent** | Published to Pub/Sub when task status changes (created, updated, completed) |
+| **TaskEvent** | Messages on Pub/Sub for `task.created`, `task.status_changed`, plus `demo.manual` from the UI |
 
 This domain is complex enough to show Clean Architecture separation but simple enough for a POC.
 
 ## Application flow (user → system)
 
-1. User opens the React app → Login or Register page
-2. **Register:** `POST /api/v1/auth/register` → server creates user, returns JWT
-3. **Login:** `POST /api/v1/auth/login` → server validates credentials, returns JWT
-4. Authenticated user sees Task Dashboard → `GET /api/v1/tasks` (with JWT in `Authorization` header)
-5. **Create task:** `POST /api/v1/tasks` → server persists to Cloud SQL → publishes `task.created` event to Pub/Sub
-6. **Update task status:** `PATCH /api/v1/tasks/:id/status` → server updates DB → publishes `task.status_changed` event
-7. **Pub/Sub subscriber** (separate goroutine or Cloud Run service) receives events → processes (log, notify, analytics)
-8. **Trigger Pub/Sub demo:** UI button calls `POST /api/v1/events/publish` → publishes a test message → subscriber logs it
+1. User opens the React app (`BrowserRouter`) → `/login` or `/register`, or `/` for the dashboard
+2. **Dashboard guard:** `PrivateRoute` checks `AuthContext` + `localStorage` (`tm_jwt` / `tm_user`); if no token → redirect to `/login`; optional rehydrate from storage on refresh
+3. **HTTP client:** Axios (`src/services/api.ts`) sets `Authorization: Bearer <tm_jwt>` on every request from `localStorage`
+4. **Register:** `POST /api/v1/auth/register` → validates email (`net/mail`) + password → bcrypt → `INSERT users` → JSON **`{ "token", "user" }`** (lowercase keys)
+5. **Login:** `POST /api/v1/auth/login` → same response shape; client stores token + user, then React Router can show `/`
+6. **List tasks:** `GET /api/v1/tasks` … (JWT required) — offset pages and optional **cursor** pagination
+7. **Get one task:** `GET /api/v1/tasks/:id` (owner check → 403 if not yours)
+8. **Create task:** `POST /api/v1/tasks` → persist → use case calls `EventPublisher.Publish` → **infrastructure publisher** merges `topic` into the JSON payload → GCP topic **or** noop when `DisablePubSub` / empty project
+9. **Update task status:** `PATCH /api/v1/tasks/:id/status` → DB update → `task.status_changed` publish (same publisher path)
+10. **Delete task:** `DELETE /api/v1/tasks/:id` → 204 when OK
+11. **Subscriber:** In **this POC**, the Pub/Sub subscriber runs in the **same OS process** as the Gin server (`cmd/api/main.go` — `sub.Run` + `ListenAndServe` under one shutdown context). A second Cloud Run service is *optional* for production scale-out
+12. **Pub/Sub demo:** UI calls `POST /api/v1/events/publish` → use case → publish `demo.manual` → response includes `topic` from `EventPublisher.TopicID()`
 
 ## Clean Architecture layers
 
@@ -108,16 +114,16 @@ Strict layer separation — **dependencies point inward only** (Dependency Rule)
 | Auth | `infrastructure/auth` middleware | Extract JWT from `Authorization: Bearer <token>`, validate, inject `userID` into context |
 | Business rules | `usecase` | `CreateTask`: validate → persist via `TaskRepository` → publish event via `EventPublisher` |
 | | | `UpdateTaskStatus`: load task → authorize (owner check) → update → publish `task.status_changed` |
-| | | `GetTasks`: load from repository with pagination + filtering |
-| Data | `repository` (GORM + PostgreSQL) | SQL queries with proper indexing, `LIMIT`/`OFFSET` pagination |
-| Events | `infrastructure/pubsub` | Publish JSON messages to GCP Pub/Sub topic |
+| | | `ListTasks`: load from repository with pagination, filters, sort, and optional keyset **cursor** |
+| Data | `repository` (GORM + PostgreSQL) | SQL queries with composite / partial indexes; offset + cursor paths |
+| Events | `infrastructure/pubsub` | `EventPublisher`: `Publish` + `TopicID()` — implementation marshals payload to JSON, injects **`topic`**, then sends to GCP or logs noop locally |
 
 ## Data flow
 
 **Authentication (Register + Login)**
 
-- **Register:** Handler → Use Case validates + hashes password (bcrypt) → Repository `INSERT users` → Use Case generates JWT → Handler returns `{ token }`
-- **Login:** Handler → Use Case loads user by email → compare hash → generate JWT → Handler returns `{ token }`
+- **Register:** Handler → Use Case **email format** (`mail.ParseAddress`, no display-name form) + bcrypt → Repository `INSERT users` → JWT → Handler returns **`{ "token", "user" }`**
+- **Login:** Same validation → `FindByEmail` → bcrypt compare → **`{ "token", "user" }`**
 
 **Task CRUD**
 
@@ -127,8 +133,9 @@ Strict layer separation — **dependencies point inward only** (Dependency Rule)
 
 **Pub/Sub event processing**
 
-- Publisher serializes event to JSON → sends to GCP Pub/Sub topic `task-events`
-- Subscriber pulls from subscription `task-events-sub` → deserializes → processes (log, webhook, etc.) → `Ack`
+- **Publish path:** Use case passes a Go `map` / payload → **Publisher** normalizes to JSON **and sets `topic`** from configured topic ID → publish to GCP **or** noop (`local-noop`) when disabled
+- **Subscribe path (POC):** In-process pull worker → same binary as API → log / process message → `Ack`
+- **Terraform / GCP:** Topic + subscription names come from env (e.g. `PUBSUB_TOPIC_ID`, `PUBSUB_SUBSCRIPTION_ID`) matching `pubsub.tf`
 
 ## GCP integration map
 
@@ -152,13 +159,13 @@ flowchart TB
   end
   subgraph UseCase ["Use Case"]
     UC[Business Logic]
-    PI[Port Interfaces]
-    DTO[DTOs]
+  PI[Port Interfaces — TaskRepository, EventPublisher TopicID+Publish, JWTService, UserRepository]
+  DTO[DTOs]
   end
   subgraph Adapters ["Adapters (outer)"]
     REPO[Repository — GORM/PostgreSQL]
     HTTP[Delivery — Gin Handlers]
-    PS[Infrastructure — Pub/Sub]
+    PS[Infrastructure — Pub/Sub Publisher + Subscriber]
     AUTH[Infrastructure — JWT]
   end
 
@@ -180,33 +187,34 @@ sequenceDiagram
   participant C as React Client
   participant MW as JWT Middleware
   participant H as Gin Handler
-  participant U as UseCase
-  participant R as Repository
-  participant DB as Cloud SQL (PostgreSQL)
-  participant PS as Pub/Sub
+  participant U as TaskUseCase
+  participant R as TaskRepository
+  participant DB as PostgreSQL
+  participant P as Pub/Sub Publisher
 
   C->>MW: POST /api/v1/tasks (Bearer token)
   MW->>MW: Validate JWT
-  MW->>H: Inject userID to context
+  MW->>H: Inject userID into Gin context
   H->>U: CreateTask(userID, dto)
-  U->>U: Validate + build entity
+  U->>U: Validate + build domain.Task
   U->>R: Save(task)
   R->>DB: INSERT INTO tasks ...
   DB-->>R: OK
   R-->>U: task
-  U->>PS: Publish("task.created", event)
-  PS-->>U: OK
-  U-->>H: TaskResponseDTO
+  U->>P: Publish("task.created", payload map)
+  Note over P: JSON marshal payload + inject topic + publish or noop
+  P-->>U: messageId (or local-noop)
+  U-->>H: TaskDTO
   H-->>C: 201 JSON
 
-  C->>MW: GET /api/v1/tasks?page=1&limit=10
+  C->>MW: GET /api/v1/tasks?page=1&limit=10 (optional cursor, status, sort)
   MW->>H: Inject userID
-  H->>U: GetTasks(userID, pagination)
-  U->>R: FindByUserID(userID, limit, offset)
-  R->>DB: SELECT ... WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3
-  DB-->>R: rows
-  R-->>U: []Task, totalCount
-  U-->>H: PaginatedResponse[TaskDTO]
+  H->>U: ListTasks(userID, TaskListParams)
+  U->>R: FindByUser(ctx, userID, params)
+  R->>DB: SELECT ... indexed list / keyset when cursor set
+  DB-->>R: tasks, total, nextCursor?
+  R-->>U: TaskListResult
+  U-->>H: TaskListOutput JSON
   H-->>C: 200 JSON
 ```
 
@@ -214,16 +222,23 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-  participant API as Backend API
-  participant T as Pub/Sub Topic (task-events)
-  participant S as Subscription (task-events-sub)
-  participant W as Subscriber Worker
+  participant UC as TaskUseCase
+  participant PUB as Publisher (infra)
+  participant T as Pub/Sub Topic
+  participant S as Subscription
+  participant SUB as Subscriber (same process as API in POC)
 
-  API->>T: Publish JSON {event_type, task_id, ...}
-  T->>S: Deliver message
-  S->>W: Pull / Push message
-  W->>W: Process event (log, notify, analytics)
-  W->>S: Ack
+  UC->>PUB: Publish(eventType, payload)
+  PUB->>PUB: Merge topic into JSON body
+  alt GCP enabled
+    PUB->>T: Publish message + attributes
+    T->>S: Fan-out
+    S->>SUB: Pull delivery (worker goroutine)
+    SUB->>SUB: Deserialize, log / side effects
+    SUB->>S: Ack
+  else Local / DisablePubSub
+    PUB->>PUB: Log "would publish" + return local-noop
+  end
 ```
 
 ## Diagram — GCP deployment topology
@@ -231,12 +246,11 @@ sequenceDiagram
 ```mermaid
 flowchart LR
   subgraph GitHub
-    GHA[GitHub Actions]
+    GHA[GitHub Actions — ci.yml + deploy]
   end
   subgraph GCP ["Google Cloud Platform"]
     AR[Artifact Registry]
-    CR_API[Cloud Run — API]
-    CR_SUB[Cloud Run — Subscriber]
+    CR[Cloud Run — one service image]
     CSQL[Cloud SQL — PostgreSQL]
     PSTOPIC[Pub/Sub Topic]
     PSSUB[Pub/Sub Subscription]
@@ -244,21 +258,74 @@ flowchart LR
     IAM[Cloud IAM]
   end
   subgraph Client
-    FE[React SPA — CDN/Bucket]
+    FE[React SPA — Vite dev or static host]
   end
 
-  GHA -->|docker push| AR
-  AR -->|deploy| CR_API
-  AR -->|deploy| CR_SUB
-  CR_API -->|SQL| CSQL
-  CR_API -->|publish| PSTOPIC
+  GHA -->|docker build / push| AR
+  AR -->|deploy revision| CR
+  CR -->|Cloud SQL socket + DATABASE_URL secret| CSQL
+  CR -->|publish| PSTOPIC
   PSTOPIC --> PSSUB
-  PSSUB -->|push/pull| CR_SUB
-  SM -.->|secrets| CR_API
-  SM -.->|secrets| CR_SUB
-  IAM -.->|permissions| CR_API
-  IAM -.->|permissions| CR_SUB
-  FE -->|HTTPS| CR_API
+  PSSUB -->|pull subscriber goroutine in same container| CR
+  SM -.->|JWT_SECRET + DATABASE_URL secret_key_ref| CR
+  IAM -.->|run SA: sql client, pubsub, secretAccessor| CR
+  FE -->|HTTPS / JSON API| CR
+```
+
+*POC note:* The Go container runs **both** the HTTP server and the Pub/Sub **pull subscriber** (`cmd/api/main.go`). You can split the subscriber into a second Cloud Run service later for independent scaling.
+
+## Diagram — Frontend auth & routing
+
+```mermaid
+flowchart TB
+  subgraph Router [React Router]
+    RT["/  → PrivateRoute"]
+    RL["/login"]
+    RG["/register"]
+  end
+  subgraph Guard [PrivateRoute]
+    CHK{JWT in memory or localStorage tm_jwt?}
+    RH[rehydrateFromStorage]
+    LO[loading / stuck CTA]
+    OK[render children]
+  end
+  subgraph Pages [Pages]
+    DB[DashboardContent — tasks, PubSubDemo]
+  end
+  subgraph API [HTTP]
+    AX[Axios — interceptor adds Bearer from localStorage]
+  end
+
+  RT --> CHK
+  CHK -->|has token, state empty| RH
+  CHK -->|no token| RL
+  CHK -->|token + user| OK
+  RH --> LO
+  OK --> DB
+  DB --> AX
+  RL --> AX
+  RG --> AX
+```
+
+## Diagram — Local dev vs GCP Pub/Sub
+
+```mermaid
+flowchart LR
+  subgraph Local
+    V[Vite :5173]
+    G[Go API :8080]
+    PG[(Docker Postgres :5433)]
+    V -->|proxy /api| G
+    G --> PG
+    G -->|DisablePubSub or empty project| NOOP[Publisher noop / log only]
+  end
+  subgraph GCP
+    CR[Cloud Run]
+    SQL[(Cloud SQL)]
+    TOP[Pub/Sub topic]
+    CR --> SQL
+    CR -->|real client| TOP
+  end
 ```
 
 ## Backend tech stack
@@ -274,7 +341,7 @@ flowchart LR
 | **bcrypt** | Password hashing |
 | **godotenv** | Optional `.env` for local development |
 | **testify** | `assert` + `mock` for unit tests |
-| **validator** | Struct validation for request DTOs |
+| **validator** | (optional) struct validation; many rules live in use case / handler bind |
 
 ## Frontend tech stack
 
@@ -283,9 +350,9 @@ flowchart LR
 | **React 19** | UI framework — functional components + hooks |
 | **Vite** | Build and dev server |
 | **TypeScript** | Type safety |
-| **Tailwind CSS** | Utility-first styling |
+| **Tailwind CSS v4** | `@tailwindcss/vite` — utility classes in components |
 | **React Router** | Client-side routing |
-| **Axios** or **fetch** | HTTP client to backend API |
+| **Axios** | HTTP client — base URL / proxy; request interceptor sets `Authorization` from `localStorage` |
 
 ## Infrastructure / DevOps tech stack
 
@@ -293,7 +360,7 @@ flowchart LR
 |-----------|--------|
 | **Terraform** | IaC — provision Cloud Run, Cloud SQL, Pub/Sub, IAM, Secret Manager |
 | **Docker** | Multi-stage build for Go binary |
-| **GitHub Actions** | CI/CD — test, build, push image, deploy to Cloud Run |
+| **GitHub Actions** | `ci.yml` — test + build + `terraform validate`; `deploy.yml` — image push + Cloud Run (manual / WIF) |
 | **Cloud SQL Auth Proxy** | Secure local connection to Cloud SQL during development |
 
 ## Why Go + Gin
@@ -358,7 +425,7 @@ For a POC, GORM accelerates development. Performance-critical queries use `db.Ra
 backend/
 ├── cmd/
 │   └── api/
-│       └── main.go                    # Entry: config, DI, Gin, graceful shutdown
+│       └── main.go                    # Config, migrate, DB, Pub/Sub publisher + subscriber goroutine, Gin, graceful shutdown
 ├── internal/
 │   ├── config/
 │   │   └── config.go                  # Env / .env loading (DB, JWT, GCP, ports)
@@ -367,10 +434,14 @@ backend/
 │   │   ├── task.go                    # Task entity + TaskStatus enum
 │   │   └── errors.go                  # Domain-level errors
 │   ├── usecase/
-│   │   ├── auth_usecase.go            # Register, Login (ports: UserRepository, JWTService)
-│   │   ├── task_usecase.go            # CRUD + publish events (ports: TaskRepository, EventPublisher)
-│   │   ├── ports.go                   # Interfaces: UserRepository, TaskRepository, EventPublisher, JWTService
-│   │   └── dto.go                     # Request/Response DTOs
+│   │   ├── auth_usecase.go            # Register, Login + email parse (ports: UserRepository, JWTService)
+│   │   ├── task_usecase.go            # List/Get/Create/Update/Delete/PublishDemo + events
+│   │   ├── ports.go                   # UserRepository, TaskRepository, EventPublisher, JWTService
+│   │   ├── dto.go                     # DTOs — AuthOutput uses json token/user
+│   │   ├── parse.go                   # Query helpers — TaskStatus/Priority/Cursor (wraps domain)
+│   │   ├── cursor.go                  # Cursor encode/decode for list params
+│   │   ├── errors.go                  # Use-case level errors if any
+│   │   └── *_test.go                  # Unit tests + AuthOutput JSON contract test
 │   ├── repository/
 │   │   ├── postgres_user.go           # GORM UserRepository implementation
 │   │   ├── postgres_task.go           # GORM TaskRepository implementation (optimized queries)
@@ -383,7 +454,8 @@ backend/
 │   │       ├── middleware/
 │   │       │   ├── jwt.go             # JWT auth middleware
 │   │       │   └── cors.go            # CORS middleware
-│   │       └── router.go              # Route registration
+│   │       ├── router.go              # Route registration
+│   │       └── router_test.go         # httptest — login, register, tasks, JWT
 │   └── infrastructure/
 │       ├── auth/
 │       │   └── jwt_service.go         # JWT generation + validation (implements JWTService port)
@@ -391,10 +463,9 @@ backend/
 │           ├── publisher.go           # GCP Pub/Sub publisher (implements EventPublisher port)
 │           └── subscriber.go          # GCP Pub/Sub subscriber (pull-based worker)
 ├── migrations/
-│   ├── 000001_create_users.up.sql
-│   ├── 000001_create_users.down.sql
-│   ├── 000002_create_tasks.up.sql
-│   └── 000002_create_tasks.down.sql
+│   ├── 000001_create_users.*.sql     # UNIQUE(email) only — no extra email index
+│   ├── 000002_create_tasks.*.sql
+│   └── 000003_drop_redundant_users_email_idx.*.sql
 ├── pkg/
 │   ├── response/
 │   │   └── json.go                    # Standard JSON response helpers
@@ -418,19 +489,26 @@ backend/
 frontend/
 ├── src/
 │   ├── components/
-│   │   ├── TaskCard.tsx               # Single task display
-│   │   ├── TaskForm.tsx               # Create/edit task form
-│   │   ├── TaskList.tsx               # Task list with pagination
-│   │   └── PubSubDemo.tsx             # Button to trigger Pub/Sub test message
+│   │   ├── PrivateRoute.tsx           # Auth gate + rehydrate + loading UI
+│   │   ├── TaskCard.tsx
+│   │   ├── TaskForm.tsx
+│   │   ├── TaskList.tsx
+│   │   └── PubSubDemo.tsx
+│   ├── context/
+│   │   └── AuthContext.tsx            # login/register/logout, tm_jwt / tm_user
 │   ├── pages/
 │   │   ├── LoginPage.tsx
 │   │   ├── RegisterPage.tsx
-│   │   └── DashboardPage.tsx          # Task dashboard (main page)
+│   │   └── DashboardPage.tsx          # PrivateRoute → DashboardContent
 │   ├── hooks/
 │   │   ├── useAuth.ts                 # JWT token management
 │   │   └── useTasks.ts                # Task API calls
 │   ├── services/
-│   │   └── api.ts                     # Axios/fetch client + interceptors (JWT header)
+│   │   └── api.ts                     # Axios + Bearer interceptor + task/auth APIs
+│   ├── utils/
+│   │   └── validation.ts              # e.g. looksLikeEmail (shared with forms)
+│   ├── test/
+│   │   └── setup.ts                   # Vitest + jest-dom
 │   ├── types/
 │   │   └── index.ts                   # TypeScript types matching backend DTOs
 │   ├── App.tsx
@@ -439,8 +517,9 @@ frontend/
 ├── public/
 ├── package.json
 ├── tsconfig.json
-├── vite.config.ts
-├── tailwind.config.js
+├── eslint.config.js
+├── vite.config.ts                     # @tailwindcss/vite + React plugin; dev proxy /api → 8080
+├── vitest.config.ts                   # Unit tests (jsdom)
 └── Dockerfile                         # Nginx static serve (production)
 ```
 
@@ -460,7 +539,8 @@ terraform/
 
 .github/
 └── workflows/
-    └── deploy.yml                     # CI: test → build → push → deploy to Cloud Run
+    ├── ci.yml                         # go test, npm test+build, terraform validate
+    └── deploy.yml                     # Docker push + terraform apply (dispatch)
 ```
 
 ## Database schema
@@ -539,41 +619,45 @@ sequenceDiagram
   participant R as UserRepository
   participant J as JWTService
   participant DB as PostgreSQL
+  participant MW as JWT Middleware
 
   Note over C,DB: Registration
   C->>H: POST /api/v1/auth/register {email, password, name}
   H->>U: Register(dto)
-  U->>U: Validate + bcrypt hash password
+  U->>U: parseAuthEmail (mail.ParseAddress) + bcrypt hash
   U->>R: Create(user)
   R->>DB: INSERT INTO users
-  U->>J: GenerateToken(userID)
+  U->>J: GenerateToken(userID, email)
   J-->>U: JWT string
-  U-->>H: {token, user}
+  U-->>H: AuthOutput → JSON {token, user}
   H-->>C: 201 JSON
 
   Note over C,DB: Login
   C->>H: POST /api/v1/auth/login {email, password}
-  H->>U: Login(email, password)
+  H->>U: Login(dto)
+  U->>U: parseAuthEmail
   U->>R: FindByEmail(email)
   R->>DB: SELECT ... WHERE email = $1
   U->>U: bcrypt.CompareHashAndPassword
-  U->>J: GenerateToken(userID)
+  U->>J: GenerateToken(userID, email)
   J-->>U: JWT string
   U-->>H: {token, user}
   H-->>C: 200 JSON
 
   Note over C,DB: Authenticated request
-  C->>H: GET /api/v1/tasks (Authorization: Bearer <token>)
-  H->>J: ValidateToken(token)
-  J-->>H: userID (from claims)
-  H->>U: GetTasks(userID, pagination)
+  C->>MW: GET /api/v1/tasks (Authorization: Bearer)
+  MW->>J: ValidateToken
+  J-->>MW: userID (subject claim)
+  MW->>H: Gin context userID
+  H->>U: ListTasks(userID, params)
 ```
 
 ## Frontend and backend communication
 
-- **Dev:** Vite proxy `/api` → `http://localhost:8080` (same pattern as most SPA setups)
-- **Auth:** JWT stored in memory (or `httpOnly` cookie for production); sent as `Authorization: Bearer <token>` header
-- **Production:** React build to static files → GCS bucket or Cloud Run; API on Cloud Run with custom domain or same origin behind load balancer
-- **CORS:** Backend allows configured origins; stricter in production
+- **Dev:** Vite proxies `/api` → `http://localhost:8080` (see `vite.config.ts`)
+- **Auth:** JWT and user snapshot in **`localStorage`** (`tm_jwt`, `tm_user` in `AuthContext`); Axios **request interceptor** attaches `Authorization: Bearer` on every call (not only `defaults.headers`)
+- **Guarding routes:** `PrivateRoute` + `DashboardPage`; login/register pages redirect when `isAuthenticated`
+- **Production:** Static build (e.g. GCS + CDN or Nginx container); API on Cloud Run — align `CORS_ALLOW_ORIGINS` / `VITE_API_BASE_URL` with the real origin
+- **CORS:** `middleware.CORS` uses allowlist from config
 
 API details and JSON examples: [api.md](./api.md)
